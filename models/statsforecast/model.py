@@ -23,9 +23,9 @@ class StatsForecastModel(fev.ForecastingModel):
         self.model = model.lower().replace("-", "").replace("_", "").replace(" ", "")
         self.max_context_length = max_context_length
         self.max_season_length = max_season_length
-        # If set, for every series and model whose widest prediction interval (over the horizon) is not finite or is
-        # larger than `interval_guard_k` times the range of its context, the quantile columns of that model are replaced
-        # by the SeasonalNaive quantiles. Point forecasts are not changed. None (default) keeps the original behavior.
+        # If set, the quantiles of a model are replaced by the SeasonalNaive quantiles for every series where, at any step
+        # of the horizon, a quantile is not finite or the widest interval is larger than `interval_guard_k` times the range
+        # of the context. Point forecasts are not changed. None (default) keeps the original behavior.
         self.interval_guard_k = interval_guard_k
 
     def _get_models(self, seasonality: int) -> list:
@@ -120,9 +120,10 @@ class StatsForecastModel(fev.ForecastingModel):
 
         model_names = [str(m) for m in predictor.models]
         if guard_predictor is not None:
-            forecast_df = self._apply_interval_guard(
-                forecast_df, train_df, model_names, levels, window.horizon, quantile_levels, guard_predictor
-            )
+            with self._record_inference_time():
+                forecast_df = self._apply_interval_guard(
+                    forecast_df, train_df, model_names, levels, window.horizon, quantile_levels, guard_predictor
+                )
         forecast_df["predictions"] = forecast_df[model_names].median(1)
         for q in quantile_levels:
             suffix = self._quantile_to_suffix(q)
@@ -147,32 +148,37 @@ class StatsForecastModel(fev.ForecastingModel):
         quantile_levels: list[float],
         guard_predictor,
     ) -> pd.DataFrame:
-        """Replace the quantile columns of series with an implausibly wide (or non-finite) interval by SeasonalNaive's."""
-        stats = train_df.groupby("unique_id")["y"].agg(rng=lambda x: x.max() - x.min(), mean="mean")
-        threshold = self.interval_guard_k * np.maximum(stats["rng"].to_numpy(), 1e-6 * np.maximum(1.0, np.abs(stats["mean"].to_numpy())))
-        threshold = pd.Series(threshold, index=stats.index)
-        widest = max(levels)
-        flagged_per_model = {}
+        """Replace the quantiles of series with a non-finite or implausibly wide interval by those of SeasonalNaive."""
+        item_ids = forecast_df["unique_id"]
+        context = train_df.groupby("unique_id")["y"].agg(["min", "max", "mean"])
+        context_range = np.maximum(context["max"] - context["min"], 1e-6 * context["mean"].abs().clip(lower=1.0))
+        max_width = item_ids.map(self.interval_guard_k * context_range).astype("float64")
+        suffixes = [self._quantile_to_suffix(q) for q in quantile_levels]
+
+        flagged = {}
         for m in model_names:
-            width = (forecast_df[f"{m}-hi-{widest}"] - forecast_df[f"{m}-lo-{widest}"]).groupby(forecast_df["unique_id"]).max()
-            width = width.reindex(stats.index)
-            flagged_per_model[m] = ~np.isfinite(width.to_numpy()) | (width.to_numpy() > threshold.to_numpy())
-        if not any(f.any() for f in flagged_per_model.values()):
+            width = (forecast_df[f"{m}-hi-{max(levels)}"] - forecast_df[f"{m}-lo-{max(levels)}"]).abs()
+            is_finite = np.isfinite(forecast_df[[m + suffix for suffix in suffixes]]).all(axis=1)
+            # Check each step before grouping. Aggregating the width first would skip NaN steps.
+            flagged[m] = (~is_finite | (width > max_width)).groupby(item_ids).transform("any").to_numpy()
+
+        any_flagged = np.any(list(flagged.values()), axis=0)
+        if not any_flagged.any():
             return forecast_df
+
+        fallback_train_df = train_df[train_df["unique_id"].isin(item_ids[any_flagged].unique())]
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             fallback_df = guard_predictor.forecast(
-                h=horizon, df=train_df[["unique_id", "ds", "y"]], level=levels
+                h=horizon, df=fallback_train_df[["unique_id", "ds", "y"]], level=levels
             )
-        assert (fallback_df["unique_id"].to_numpy() == forecast_df["unique_id"].to_numpy()).all()
+        assert (fallback_df["unique_id"].to_numpy() == item_ids[any_flagged].to_numpy()).all()
+
         forecast_df = forecast_df.copy()
-        for m, flagged in flagged_per_model.items():
-            rows = forecast_df["unique_id"].isin(stats.index[flagged]).to_numpy()
-            if not rows.any():
-                continue
-            for q in quantile_levels:
-                suffix = self._quantile_to_suffix(q)
-                forecast_df.loc[rows, m + suffix] = fallback_df.loc[rows, "SeasonalNaive" + suffix].to_numpy()
+        for m, rows in flagged.items():
+            for suffix in suffixes:
+                fallback_values = fallback_df.loc[rows[any_flagged], "SeasonalNaive" + suffix].to_numpy()
+                forecast_df.loc[rows, m + suffix] = fallback_values
         return forecast_df
 
     @staticmethod

@@ -58,6 +58,9 @@ def run_task(task, nj):
         stats = tr.groupby("unique_id")["y"].agg(rng=lambda s: s.max() - s.min(), mean="mean")
         width = (fe["AutoETS-hi-80"] - fe["AutoETS-lo-80"]).groupby(fe["unique_id"]).max()
         wd = width.reindex(stats.index)
+        # the grouped max skips NaN, so check every step: a series with any non-finite quantile counts as not finite
+        finite = np.isfinite(fe[["AutoETS" + suffix(q) for q in qs]]).all(axis=1).groupby(fe["unique_id"]).all()
+        wd = wd.where(finite.reindex(stats.index, fill_value=False))
         thr_base = np.maximum(stats["rng"].values, 1e-6 * np.maximum(1.0, np.abs(stats["mean"].values)))
         nseries += len(stats)
         need_sn = None
